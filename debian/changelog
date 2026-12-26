@@ -1,0 +1,7 @@
+fcitx4-wayland-bridge (0.1.0) unstable; urgency=medium
+
+  * Initial release.
+  * Bridge KWin input-method-v1 to Fcitx 4 D-Bus input contexts.
+  * Add KWin integration helper and Chinese documentation.
+
+ -- Peng Yihao <pengyihao@linzhuotech.com>  Sun, 27 Dec 2026 03:25:00 +0800

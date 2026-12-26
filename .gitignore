@@ -1,0 +1,15 @@
+/build/
+/debian/.debhelper/
+/debian/files
+/debian/*.substvars
+/debian/fcitx4-wayland-bridge/
+/debian/fcitx4-wayland-bridge.debhelper.log
+/debian/debhelper-build-stamp
+/debian/*.debhelper/
+/debian/docs/
+/debian/tmp/
+/dist/
+*.o
+*.deb
+*.changes
+*.buildinfo

@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+# Use the distribution pkgconfig directories explicitly.  This avoids picking
+# up a second GLib installed under /usr/local on some development machines.
+DEB_HOST_MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
+export PKG_CONFIG_LIBDIR := /usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig:/usr/share/pkgconfig
+
+override_dh_shlibdeps:
+	LD_LIBRARY_PATH=/usr/lib/$(DEB_HOST_MULTIARCH) dh_shlibdeps
+
+%:
+	dh $@

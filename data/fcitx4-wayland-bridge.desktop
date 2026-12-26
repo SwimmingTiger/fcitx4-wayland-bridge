@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Fcitx 4 Wayland Bridge
+Name[zh_CN]=Fcitx 4 Wayland 输入法桥接
+Comment=Expose Fcitx 4 to native Wayland clients through KWin input-method-v1
+Comment[zh_CN]=通过 KWin input-method-v1 向原生 Wayland 应用提供 Fcitx 4 输入法
+Exec=/usr/bin/fcitx4-wayland-bridge
+Terminal=false
+Categories=System;Utility;
+StartupNotify=false
+NoDisplay=true
+X-KDE-Wayland-VirtualKeyboard=true

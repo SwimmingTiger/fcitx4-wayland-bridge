@@ -1,0 +1,300 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Configure KWin to launch fcitx4-wayland-bridge as its Wayland input method.
+# This script deliberately does not start the bridge itself: only KWin can give
+# the bridge the private WAYLAND_SOCKET connection that exposes
+# zwp_input_method_v1.
+
+set -u
+
+APP=fcitx4-wayland-bridge
+DESKTOP_DIR=/usr/share/applications
+DESKTOP_FILE=${FCITX4_WAYLAND_BRIDGE_DESKTOP:-$DESKTOP_DIR/$APP.desktop}
+KWINRC=${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/kwinrc
+STATE_DIR=${XDG_STATE_HOME:-${HOME:-/nonexistent}/.local/state}/$APP
+
+usage() {
+    cat <<EOF
+用法: $APP-setup enable|disable|status
+
+  enable   配置 KWin 在启动时用本桥接程序作为 Wayland 输入法
+  disable  恢复启用前的 KWin 配置
+  status   查看当前配置和 KWin/桥接进程状态
+
+本脚本只需在桌面用户下运行，不要使用 sudo。
+EOF
+}
+
+die() {
+    printf '%s-setup: %s\n' "$APP" "$*" >&2
+    exit 1
+}
+
+info() {
+    printf '%s-setup: %s\n' "$APP" "$*"
+}
+
+warn() {
+    printf '%s-setup: 警告: %s\n' "$APP" "$*" >&2
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    die "请不要以 root/sudo 身份运行。本脚本会修改当前桌面用户的 kwinrc。"
+fi
+
+if [ "${HOME:-}" = "" ] || [ "$HOME" = "/nonexistent" ]; then
+    die "HOME 环境变量未设置。"
+fi
+
+need_tool() {
+    command -v "$1" >/dev/null 2>&1 || die "找不到命令 $1，请安装 $2。"
+}
+
+kread() {
+    kreadconfig5 --file kwinrc --group Wayland --key "$1" 2>/dev/null || true
+}
+
+kwrite() {
+    kwriteconfig5 --file kwinrc --group Wayland --key "$1" "$2"
+}
+
+kwrite_bool() {
+    kwriteconfig5 --file kwinrc --group Wayland --type bool --key "$1" "$2"
+}
+
+kdelete() {
+    kwriteconfig5 --file kwinrc --group Wayland --key "$1" --delete 2>/dev/null || true
+}
+
+# Returns true only when the key is actually present in the [Wayland] group.
+key_present() {
+    [ -f "$KWINRC" ] || return 1
+    awk -v key="$1" '
+        BEGIN { in_wayland = 0; found = 0 }
+        /^\[/ {
+            in_wayland = ($0 == "[Wayland]")
+            next
+        }
+        in_wayland && index($0, key "=") == 1 {
+            found = 1
+            exit
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$KWINRC"
+}
+
+kwin_dbus_available() {
+    command -v busctl >/dev/null 2>&1 || return 1
+    busctl --user get-property org.kde.KWin /VirtualKeyboard \
+        org.kde.kwin.VirtualKeyboard enabled >/dev/null 2>&1
+}
+
+kwin_bool_property() {
+    busctl --user get-property org.kde.KWin /VirtualKeyboard \
+        org.kde.kwin.VirtualKeyboard "$1" 2>/dev/null | awk '{print $2}'
+}
+
+kwin_set_enabled() {
+    command -v busctl >/dev/null 2>&1 || return 1
+    busctl --user set-property org.kde.KWin /VirtualKeyboard \
+        org.kde.kwin.VirtualKeyboard enabled b "$1" >/dev/null 2>&1
+}
+
+kwin_request_reload() {
+    if command -v qdbus >/dev/null 2>&1; then
+        qdbus org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
+    fi
+}
+
+bridge_process_running() {
+    # Only the installed executable path; this avoids matching this setup
+    # script, editors, or a shell command that merely mentions the name.
+    pgrep -f '/usr/bin/fcitx4-wayland-bridge( |$)' >/dev/null 2>&1
+}
+
+check_desktop_file() {
+    [ -f "$DESKTOP_FILE" ] || die "找不到桌面文件 $DESKTOP_FILE。请先安装软件包。"
+    grep -q '^X-KDE-Wayland-VirtualKeyboard=true' "$DESKTOP_FILE" ||
+        warn "桌面文件缺少 X-KDE-Wayland-VirtualKeyboard=true，KWin 的 KCM 可能无法识别它。"
+}
+
+save_original() {
+    mkdir -p "$STATE_DIR"
+
+    if key_present InputMethod; then
+        printf '1\n' > "$STATE_DIR/input-method.present"
+        kread InputMethod > "$STATE_DIR/input-method.value"
+    else
+        printf '0\n' > "$STATE_DIR/input-method.present"
+        : > "$STATE_DIR/input-method.value"
+    fi
+
+    if key_present VirtualKeyboardEnabled; then
+        printf '1\n' > "$STATE_DIR/virtual-keyboard-enabled.present"
+        kread VirtualKeyboardEnabled > "$STATE_DIR/virtual-keyboard-enabled.value"
+    else
+        printf '0\n' > "$STATE_DIR/virtual-keyboard-enabled.present"
+        : > "$STATE_DIR/virtual-keyboard-enabled.value"
+    fi
+
+    if [ -f "$KWINRC" ]; then
+        cp -a "$KWINRC" "$STATE_DIR/kwinrc.before-enable" 2>/dev/null || true
+    fi
+    : > "$STATE_DIR/enabled"
+    info "已记录原 KWin 配置，备份目录: $STATE_DIR"
+}
+
+restore_original() {
+    if [ -f "$STATE_DIR/input-method.present" ] &&
+       [ "$(cat "$STATE_DIR/input-method.present")" = "1" ]; then
+        kwrite InputMethod "$(cat "$STATE_DIR/input-method.value")"
+    else
+        kdelete InputMethod
+    fi
+
+    if [ -f "$STATE_DIR/virtual-keyboard-enabled.present" ] &&
+       [ "$(cat "$STATE_DIR/virtual-keyboard-enabled.present")" = "1" ]; then
+        value=$(cat "$STATE_DIR/virtual-keyboard-enabled.value")
+        case "$value" in
+            true|false) kwrite_bool VirtualKeyboardEnabled "$value" ;;
+            *) kwrite VirtualKeyboardEnabled "$value" ;;
+        esac
+    else
+        kdelete VirtualKeyboardEnabled
+    fi
+}
+
+show_live_status() {
+    if ! kwin_dbus_available; then
+        info "KWin 当前未运行或未提供 VirtualKeyboard D-Bus 接口；配置已写入，将在下次登录时生效。"
+        return
+    fi
+
+    available=$(kwin_bool_property available)
+    if [ "$available" = "true" ]; then
+        info "KWin 已加载输入法命令（VirtualKeyboard.available=true）。"
+        if bridge_process_running; then
+            info "桥接进程正在运行。"
+        else
+            info "桥接进程尚未启动；文本输入框首次被聚焦后 KWin 会启动它。"
+        fi
+    else
+        warn "KWin 没有即时重载 [Wayland] InputMethod（available=false）。"
+        warn "在 UOS/Deepin 的 KWin 5.27 上这是已知现象，请注销并重新登录后生效。"
+        warn "不要手动运行 $APP；它必须由 KWin 通过私有 Wayland 连接启动。"
+    fi
+}
+
+enable_bridge() {
+    need_tool kwriteconfig5 kconfig-bin
+    need_tool kreadconfig5 kconfig-bin
+    check_desktop_file
+
+    if [ ! -f "$STATE_DIR/enabled" ]; then
+        save_original
+    else
+        info "检测到已启用记录，保留第一次启用前的备份。"
+    fi
+
+    kwrite_bool VirtualKeyboardEnabled true
+    kwrite InputMethod "$DESKTOP_FILE"
+
+    if kwin_dbus_available; then
+        # If virtual keyboard support was disabled, turn it on for this session
+        # as well.  The config above covers the next session if this KWin build
+        # does not reload the InputMethod command live.
+        kwin_set_enabled true || true
+        kwin_request_reload
+        sleep 1
+    fi
+
+    info "已配置 KWin 使用 $DESKTOP_FILE"
+    show_live_status
+    info "如浏览器仍需输入法，请确认它以 Wayland text-input 运行（Chromium/Chrome 需 --enable-wayland-ime）。"
+}
+
+disable_bridge() {
+    need_tool kwriteconfig5 kconfig-bin
+    need_tool kreadconfig5 kconfig-bin
+
+    if [ -f "$STATE_DIR/input-method.present" ]; then
+        restore_original
+        rm -f "$STATE_DIR/enabled"
+        info "已恢复启用前的 InputMethod 和 VirtualKeyboardEnabled 配置。"
+    else
+        # No state file: only remove our own value, never an unrelated input
+        # method command.
+        if [ "$(kread InputMethod)" = "$DESKTOP_FILE" ]; then
+            kdelete InputMethod
+            info "已移除本桥接程序的 InputMethod 配置。"
+        else
+            info "没有找到本桥接程序的启用记录，KWin 的 InputMethod 保持不变。"
+        fi
+    fi
+
+    if kwin_dbus_available; then
+        kwin_request_reload
+        sleep 1
+        if bridge_process_running; then
+            warn "桥接进程仍在运行；如果当前 KWin 不即时重载配置，请注销并重新登录。"
+            warn "本次会话中也可执行以下命令立即终止它: pkill -TERM -f '^/usr/bin/fcitx4-wayland-bridge( |$)'"
+        fi
+    fi
+
+    info "后续登录时 KWin 将不再启动 $APP。"
+}
+
+status_bridge() {
+    input_method=$(kread InputMethod)
+    vk_enabled=$(kread VirtualKeyboardEnabled)
+
+    if [ -n "$input_method" ]; then
+        printf 'kwinrc InputMethod: %s\n' "$input_method"
+    else
+        printf 'kwinrc InputMethod: (未设置)\n'
+    fi
+    if [ -n "$vk_enabled" ]; then
+        printf 'kwinrc VirtualKeyboardEnabled: %s\n' "$vk_enabled"
+    else
+        printf 'kwinrc VirtualKeyboardEnabled: (未设置)\n'
+    fi
+
+    if kwin_dbus_available; then
+        printf 'KWin VirtualKeyboard.enabled: %s\n' "$(kwin_bool_property enabled)"
+        printf 'KWin VirtualKeyboard.available: %s\n' "$(kwin_bool_property available)"
+    else
+        printf 'KWin: 未运行或无法通过 D-Bus 查询\n'
+    fi
+
+    if bridge_process_running; then
+        printf '桥接进程: 正在运行\n'
+    else
+        printf '桥接进程: 未运行\n'
+    fi
+
+    if [ -f "$STATE_DIR/enabled" ]; then
+        printf '启用备份: %s\n' "$STATE_DIR"
+    else
+        printf '启用备份: 无（尚未通过本脚本启用）\n'
+    fi
+}
+
+case "${1:-}" in
+    enable)
+        enable_bridge
+        ;;
+    disable)
+        disable_bridge
+        ;;
+    status)
+        status_bridge
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
