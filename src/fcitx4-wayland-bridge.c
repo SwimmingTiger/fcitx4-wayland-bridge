@@ -35,7 +35,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #ifndef PROJECT_VERSION
-#define PROJECT_VERSION "0.2.0"
+#define PROJECT_VERSION "0.2.1"
 #endif
 
 #define APP_NAME "fcitx4-wayland-bridge"
@@ -62,8 +62,10 @@
 #define CANDIDATE_FCITX_MIN_HEIGHT 10
 #define CANDIDATE_DISCOVERY_POLLS 2
 #define CANDIDATE_RESCAN_POLLS 10
+#define MIRROR_MAX_BUFFERS 4
 
 typedef struct Bridge Bridge;
+typedef struct PanelBuffer PanelBuffer;
 
 struct Bridge {
     GMainLoop *loop;
@@ -88,14 +90,11 @@ struct Bridge {
     struct zwp_input_panel_v1 *input_panel;
     struct wl_surface *panel_surface;
     struct zwp_input_panel_surface_v1 *panel_role;
-    struct wl_buffer *panel_buffer;
-    gpointer panel_data;
-    gsize panel_size;
+    PanelBuffer *panel_buffers;
     gint panel_width;
     gint panel_height;
     guint32 panel_hash;
     gboolean panel_visible;
-    gboolean panel_buffer_busy;
     Window candidate_window;
     gboolean candidate_is_cpis;
     Display *xdisplay;
@@ -115,6 +114,16 @@ struct Bridge {
     guint sigterm_id;
     guint sigint_id;
     gboolean debug;
+};
+
+struct PanelBuffer {
+    struct wl_buffer *wl_buffer;
+    gpointer data;
+    gsize size;
+    gint width;
+    gint height;
+    gboolean busy;
+    PanelBuffer *next;
 };
 
 static void log_message(Bridge *b, const char *level, const char *fmt, ...)
@@ -520,7 +529,7 @@ static gboolean mirror_open_x11(Bridge *b)
         return FALSE;
     }
     XSetErrorHandler(mirror_x11_error_handler);
-    LOG_DEBUG(b, "Opened X11 display for candidate mirroring");
+    LOG_INFO(b, "Opened X11 display for candidate mirroring");
     return TRUE;
 }
 
@@ -658,34 +667,39 @@ static Window mirror_scan_candidate(Bridge *b, gboolean *is_cpis)
 
 static void panel_buffer_release(void *data, struct wl_buffer *buffer)
 {
-    Bridge *b = data;
+    PanelBuffer *entry = data;
 
     (void)buffer;
-    b->panel_buffer_busy = FALSE;
+    entry->busy = FALSE;
 }
 
 static const struct wl_buffer_listener panel_buffer_listener = {
     .release = panel_buffer_release,
 };
 
-static void panel_destroy_buffer(Bridge *b)
+static void panel_destroy_buffer(Bridge *b, PanelBuffer *entry)
 {
-    if (b->panel_buffer) {
-        wl_buffer_destroy(b->panel_buffer);
-        b->panel_buffer = NULL;
-    }
-    if (b->panel_data) {
-        munmap(b->panel_data, b->panel_size);
-        b->panel_data = NULL;
-    }
-    b->panel_size = 0;
-    b->panel_width = 0;
-    b->panel_height = 0;
-    b->panel_hash = 0;
-    b->panel_buffer_busy = FALSE;
+    PanelBuffer **link = &b->panel_buffers;
+
+    while (*link && *link != entry)
+        link = &(*link)->next;
+    if (*link)
+        *link = entry->next;
+
+    if (entry->wl_buffer)
+        wl_buffer_destroy(entry->wl_buffer);
+    if (entry->data)
+        munmap(entry->data, entry->size);
+    g_free(entry);
 }
 
-static gboolean panel_ensure_buffer(Bridge *b, gint width, gint height)
+static void panel_destroy_buffers(Bridge *b)
+{
+    while (b->panel_buffers)
+        panel_destroy_buffer(b, b->panel_buffers);
+}
+
+static PanelBuffer *panel_create_buffer(Bridge *b, gint width, gint height)
 {
     gint stride;
     gsize size;
@@ -693,15 +707,11 @@ static gboolean panel_ensure_buffer(Bridge *b, gint width, gint height)
     gpointer data;
     struct wl_shm_pool *pool;
     struct wl_buffer *buffer;
+    PanelBuffer *entry;
 
-    if (b->panel_buffer && b->panel_width == width && b->panel_height == height)
-        return TRUE;
-    if (!b->shm || b->panel_buffer_busy)
-        return FALSE;
-    if (b->panel_buffer)
-        panel_destroy_buffer(b);
-    if (width <= 0 || height <= 0 || width > 4096 || height > 2048)
-        return FALSE;
+    if (!b->shm || width <= 0 || height <= 0 ||
+        width > 4096 || height > 2048)
+        return NULL;
 
     stride = width * 4;
     size = (gsize)stride * (gsize)height;
@@ -709,27 +719,27 @@ static gboolean panel_ensure_buffer(Bridge *b, gint width, gint height)
     if (fd < 0) {
         LOG_ERR(b, "Could not create shared memory for candidate mirror: %s",
                 strerror(errno));
-        return FALSE;
+        return NULL;
     }
     if (ftruncate(fd, (off_t)size) < 0) {
         LOG_ERR(b, "Could not size shared memory for candidate mirror: %s",
                 strerror(errno));
         close(fd);
-        return FALSE;
+        return NULL;
     }
     data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) {
         LOG_ERR(b, "Could not map shared memory for candidate mirror: %s",
                 strerror(errno));
         close(fd);
-        return FALSE;
+        return NULL;
     }
 
     pool = wl_shm_create_pool(b->shm, fd, (gint32)size);
     if (!pool) {
         munmap(data, size);
         close(fd);
-        return FALSE;
+        return NULL;
     }
     buffer = wl_shm_pool_create_buffer(pool,
                                        0,
@@ -741,17 +751,44 @@ static gboolean panel_ensure_buffer(Bridge *b, gint width, gint height)
     close(fd);
     if (!buffer) {
         munmap(data, size);
-        return FALSE;
+        return NULL;
     }
 
-    wl_buffer_add_listener(buffer, &panel_buffer_listener, b);
-    b->panel_buffer = buffer;
-    b->panel_data = data;
-    b->panel_size = size;
-    b->panel_width = width;
-    b->panel_height = height;
-    b->panel_buffer_busy = FALSE;
-    return TRUE;
+    entry = g_new0(PanelBuffer, 1);
+    entry->wl_buffer = buffer;
+    entry->data = data;
+    entry->size = size;
+    entry->width = width;
+    entry->height = height;
+    wl_buffer_add_listener(buffer, &panel_buffer_listener, entry);
+    entry->next = b->panel_buffers;
+    b->panel_buffers = entry;
+    return entry;
+}
+
+static PanelBuffer *panel_acquire_buffer(Bridge *b, gint width, gint height)
+{
+    PanelBuffer *entry;
+    PanelBuffer *reusable = NULL;
+    guint count = 0;
+
+    for (entry = b->panel_buffers; entry; entry = entry->next) {
+        count++;
+        if (entry->busy)
+            continue;
+        if (entry->width == width && entry->height == height)
+            return entry;
+        if (!reusable)
+            reusable = entry;
+    }
+
+    if (reusable) {
+        panel_destroy_buffer(b, reusable);
+        count--;
+    } else if (count >= MIRROR_MAX_BUFFERS) {
+        return NULL;
+    }
+    return panel_create_buffer(b, width, height);
 }
 
 static void panel_hide(Bridge *b)
@@ -774,21 +811,20 @@ static gboolean panel_present_image(Bridge *b, XImage *image)
     gboolean attach;
     guint32 hash = 2166136261u;
     guint32 *pixels;
+    PanelBuffer *entry;
     gint x;
     gint y;
 
     if (width <= 0 || height <= 0 || width > 4096 || height > 2048)
         return FALSE;
 
-    size_changed = !b->panel_buffer ||
-                   b->panel_width != width ||
+    size_changed = b->panel_width != width ||
                    b->panel_height != height;
-    if (size_changed && b->panel_buffer_busy)
-        return FALSE;
-    if (!panel_ensure_buffer(b, width, height))
+    entry = panel_acquire_buffer(b, width, height);
+    if (!entry)
         return FALSE;
 
-    pixels = b->panel_data;
+    pixels = entry->data;
     for (y = 0; y < height; y++) {
         for (x = 0; x < width; x++) {
             unsigned long pixel = XGetPixel(image, x, y);
@@ -806,13 +842,20 @@ static gboolean panel_present_image(Bridge *b, XImage *image)
 
     attach = !b->panel_visible || size_changed || hash != b->panel_hash;
     if (attach) {
-        wl_surface_attach(b->panel_surface, b->panel_buffer, 0, 0);
+        gboolean was_visible = b->panel_visible;
+
+        wl_surface_attach(b->panel_surface, entry->wl_buffer, 0, 0);
         wl_surface_damage(b->panel_surface, 0, 0, width, height);
         wl_surface_commit(b->panel_surface);
-        b->panel_buffer_busy = TRUE;
+        entry->busy = TRUE;
         b->panel_visible = TRUE;
+        b->panel_width = width;
+        b->panel_height = height;
         b->panel_hash = hash;
-        LOG_DEBUG(b, "Mirroring candidate window (%dx%d)", width, height);
+        if (was_visible)
+            LOG_DEBUG(b, "Mirroring candidate window (%dx%d)", width, height);
+        else
+            LOG_INFO(b, "Showing candidate window mirror (%dx%d)", width, height);
         wayland_flush(b);
     }
     return TRUE;
@@ -841,7 +884,7 @@ static void try_create_panel(Bridge *b)
         return;
     }
     zwp_input_panel_surface_v1_set_overlay_panel(b->panel_role);
-    LOG_DEBUG(b, "Created input-panel overlay surface for candidate mirroring");
+    LOG_INFO(b, "Created input-panel overlay surface for candidate mirroring");
     wayland_flush(b);
 }
 
@@ -889,9 +932,9 @@ static gboolean mirror_poll_cb(gpointer data)
         Window found = mirror_scan_candidate(b, &is_cpis);
         if (found != None) {
             if (found != b->candidate_window) {
-                LOG_DEBUG(b, "Found candidate X11 window 0x%lx (%s)",
-                          (unsigned long)found,
-                          is_cpis ? "cpis-panel-service" : "fcitx");
+                LOG_INFO(b, "Found candidate X11 window 0x%lx (%s)",
+                         (unsigned long)found,
+                         is_cpis ? "cpis-panel-service" : "fcitx");
             }
             b->candidate_window = found;
             b->candidate_is_cpis = is_cpis;
@@ -910,9 +953,6 @@ static gboolean mirror_poll_cb(gpointer data)
         panel_hide(b);
         return G_SOURCE_CONTINUE;
     }
-    if (b->panel_buffer_busy)
-        return G_SOURCE_CONTINUE;
-
     image = XGetImage(b->xdisplay,
                       b->candidate_window,
                       0, 0,
@@ -945,7 +985,7 @@ static void panel_cleanup(Bridge *b)
         wl_surface_destroy(b->panel_surface);
         b->panel_surface = NULL;
     }
-    panel_destroy_buffer(b);
+    panel_destroy_buffers(b);
     if (b->xdisplay) {
         XCloseDisplay(b->xdisplay);
         b->xdisplay = NULL;

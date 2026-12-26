@@ -87,6 +87,8 @@ struct MockServer {
     bool saw_panel_frame2;
     bool saw_panel_hidden;
     bool panel_was_visible;
+    unsigned int panel_commit_count;
+    unsigned int panel_hide_count;
 
     struct MockMapping *mappings;
     struct MockBuffer *buffers;
@@ -212,7 +214,9 @@ static void finish_test(MockServer *s)
              s->saw_panel_overlay &&
              s->saw_panel_frame1 &&
              s->saw_panel_frame2 &&
-             s->saw_panel_hidden;
+             s->saw_panel_hidden &&
+             s->panel_commit_count >= 3 &&
+             s->panel_hide_count >= 2;
     }
 
     s->final_ok = ok;
@@ -224,7 +228,7 @@ static void finish_test(MockServer *s)
         printf("MOCK_FAIL grab=%d a_press=%d a_release=%d preedit=%d "
                "preedit_cursor=%d commit=%d keysym=%d bad_forward=%d "
                "panel_overlay=%d panel_frame1=%d panel_frame2=%d "
-               "panel_hidden=%d\n",
+               "panel_hidden=%d panel_commits=%u panel_hides=%u\n",
                s->saw_grab,
                s->saw_a_press,
                s->saw_a_release,
@@ -236,7 +240,9 @@ static void finish_test(MockServer *s)
                s->saw_panel_overlay,
                s->saw_panel_frame1,
                s->saw_panel_frame2,
-               s->saw_panel_hidden);
+               s->saw_panel_hidden,
+               s->panel_commit_count,
+               s->panel_hide_count);
     }
     wl_display_terminate(s->display);
 }
@@ -751,26 +757,34 @@ static void surface_commit(struct wl_client *client,
     MockSurface *surface = wl_resource_get_user_data(resource);
     MockServer *server = surface->server;
     bool was_visible = surface->visible;
+    MockBuffer *previous;
 
     (void)client;
     if (!surface->pending_changed)
         return;
     surface->pending_changed = false;
+    previous = surface->current;
     surface->current = surface->pending;
     surface->pending = NULL;
     surface->visible = surface->current != NULL;
     if (!surface->visible) {
         if (was_visible || server->panel_was_visible) {
             server->saw_panel_hidden = true;
-            printf("PANEL_HIDDEN\n");
+            server->panel_hide_count++;
+            printf("PANEL_HIDDEN count=%u\n", server->panel_hide_count);
         }
         return;
     }
 
     server->panel_was_visible = true;
+    server->panel_commit_count++;
+    printf("PANEL_COMMIT count=%u\n", server->panel_commit_count);
     panel_check_buffer(server, surface->current);
-    if (surface->current->resource) {
-        wl_buffer_send_release(surface->current->resource);
+    /* KWin keeps the current surface buffer referenced until a different
+     * buffer replaces it.  Release only the replaced buffer, not the new
+     * current one, so a single-buffer client would deadlock here. */
+    if (previous && previous != surface->current && previous->resource) {
+        wl_buffer_send_release(previous->resource);
         wl_display_flush_clients(server->display);
     }
 }

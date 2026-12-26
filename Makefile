@@ -1,4 +1,4 @@
-VERSION ?= 0.2.0
+VERSION ?= 0.2.1
 TOPDIR := $(CURDIR)
 BUILD := $(TOPDIR)/build
 BIN := $(BUILD)/fcitx4-wayland-bridge

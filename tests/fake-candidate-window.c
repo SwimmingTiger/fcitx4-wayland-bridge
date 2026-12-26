@@ -2,7 +2,7 @@
  * Stand-in for Sogou's CPIS candidate window used by the isolated mirror
  * test.  It creates an offscreen override-redirect X11 window with the same
  * WM_CLASS as the real candidate window.  SIGUSR1 changes its width and
- * colors; SIGUSR2 unmaps it.
+ * colors; SIGUSR2 toggles whether it is mapped.
  */
 
 #ifndef _GNU_SOURCE
@@ -25,7 +25,7 @@
 #define CANDIDATE_WIDTH_2 360
 
 static volatile sig_atomic_t change_frame;
-static volatile sig_atomic_t hide_window;
+static volatile sig_atomic_t toggle_window;
 static volatile sig_atomic_t quit_requested;
 
 static void handle_change(int signal_number)
@@ -34,10 +34,10 @@ static void handle_change(int signal_number)
     change_frame = 1;
 }
 
-static void handle_hide(int signal_number)
+static void handle_toggle(int signal_number)
 {
     (void)signal_number;
-    hide_window = 1;
+    toggle_window = 1;
 }
 
 static void handle_quit(int signal_number)
@@ -184,7 +184,7 @@ int main(void)
     XSync(display, False);
 
     signal(SIGUSR1, handle_change);
-    signal(SIGUSR2, handle_hide);
+    signal(SIGUSR2, handle_toggle);
     signal(SIGTERM, handle_quit);
     signal(SIGINT, handle_quit);
 
@@ -229,12 +229,21 @@ int main(void)
             printf("CANDIDATE_FRAME width=%d height=%d\n", width, height);
             fflush(stdout);
         }
-        if (hide_window) {
-            hide_window = 0;
-            hidden = 1;
-            XUnmapWindow(display, window);
-            XSync(display, False);
-            printf("CANDIDATE_HIDDEN\n");
+        if (toggle_window) {
+            toggle_window = 0;
+            if (hidden) {
+                hidden = 0;
+                XMapRaised(display, window);
+                XSync(display, False);
+                draw_frame(display, window, gc, colormap, width, height, frame);
+                XSync(display, False);
+                printf("CANDIDATE_SHOWN width=%d height=%d\n", width, height);
+            } else {
+                hidden = 1;
+                XUnmapWindow(display, window);
+                XSync(display, False);
+                printf("CANDIDATE_HIDDEN\n");
+            }
             fflush(stdout);
         }
         if (quit_requested)

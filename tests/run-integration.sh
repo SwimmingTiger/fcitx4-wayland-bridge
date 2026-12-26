@@ -151,12 +151,40 @@ if [ "$MIRROR_TEST" -eq 1 ]; then
     kill -USR2 "$CANDIDATE_PID"
 
     n=0
-    while ! grep -q '^PANEL_HIDDEN$' "$TMP/mock-server.log" 2>/dev/null; do
+    while ! grep -q '^PANEL_HIDDEN count=1$' "$TMP/mock-server.log" 2>/dev/null; do
         if ! kill -0 "$MOCK_PID" 2>/dev/null; then
             fail "mock server exited before the mirror was hidden"
         fi
         n=$((n + 1))
         [ "$n" -lt 100 ] || fail "timed out waiting for mirror hide"
+        sleep 0.1
+    done
+
+    # Re-show the same candidate window after a hide.  KWin holds the
+    # current buffer referenced while the panel is displayed and only
+    # releases it when a different buffer replaces it, so this verifies
+    # that the bridge uses more than one buffer and does not deadlock on
+    # the buffer it left behind when hiding.
+    kill -USR2 "$CANDIDATE_PID"
+
+    n=0
+    while ! grep -q '^PANEL_COMMIT count=3$' "$TMP/mock-server.log" 2>/dev/null; do
+        if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+            fail "mock server exited before the re-shown mirror was verified"
+        fi
+        n=$((n + 1))
+        [ "$n" -lt 100 ] || fail "timed out waiting for re-shown mirror"
+        sleep 0.1
+    done
+    kill -USR2 "$CANDIDATE_PID"
+
+    n=0
+    while ! grep -q '^PANEL_HIDDEN count=2$' "$TMP/mock-server.log" 2>/dev/null; do
+        if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+            fail "mock server exited before the re-shown mirror was hidden"
+        fi
+        n=$((n + 1))
+        [ "$n" -lt 100 ] || fail "timed out waiting for re-shown mirror hide"
         sleep 0.1
     done
 fi

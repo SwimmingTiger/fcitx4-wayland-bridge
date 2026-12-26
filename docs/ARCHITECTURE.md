@@ -191,13 +191,15 @@ surface；在桥接程序不调用 fcitx4 `SetCursorRect` 时，CPIS 候选窗�
 3. 用 `memfd_create()` + `mmap()` 创建共享内存，经 `wl_shm` 创建
    `WL_SHM_FORMAT_XRGB8888` buffer，再通过 `wl_surface.attach/damage/commit`
    提交给 input-panel surface。
-4. 使用单个 buffer，并等待 KWin 的 `wl_buffer.release` 后再复用；尺寸变化
-   只在 buffer 不忙时重建共享内存。
+4. 使用最多 4 个 buffer 的小池。KWin 会一直引用当前显示的 buffer，直到
+   另一个 buffer 替换它才发送 `wl_buffer.release`；因此新帧必须用空闲
+   buffer 提交，不能等待当前 buffer 的 release。旧 buffer 收到 release 后
+   才能复用或销毁，尺寸变化时只销毁或重建空闲 buffer。
 5. 候选窗变成未映射、失去输入上下文或 deactivate 时，以
    `attach(NULL)` + `commit` 隐藏镜像 surface。
 
 overlay surface 在启动时创建一次，跨 activate/deactivate 复用。程序清理时
-删除轮询定时器，隐藏并销毁 role/surface/buffer，关闭 X11 连接，再销毁
+删除轮询定时器，隐藏并销毁 role/surface 和所有 buffer，关闭 X11 连接，再销毁
 compositor/shm/input-panel 代理。
 
 ### 摆放和已知边界

@@ -1,3 +1,14 @@
+fcitx4-wayland-bridge (0.2.1) unstable; urgency=medium
+
+  * Fix candidate mirroring stalling after the first frame: use a small
+    wl_shm buffer pool instead of waiting for the currently displayed buffer
+    to be released before presenting updates.
+  * Extend the isolated mirror test to emulate KWin retaining the current
+    buffer and to verify the mirror appears again after being hidden.
+  * Log candidate mirror startup milestones at INFO for easier diagnosis.
+
+ -- Peng Yihao <pengyihao@linzhuotech.com>  Sun, 27 Dec 2026 04:08:30 +0800
+
 fcitx4-wayland-bridge (0.2.0) unstable; urgency=medium
 
   * Mirror Fcitx 4's X11 candidate window into a KWin Wayland input-panel

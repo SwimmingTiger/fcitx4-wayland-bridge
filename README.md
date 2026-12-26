@@ -128,7 +128,7 @@ Fcitx D-Bus 服务: org.fcitx.Fcitx
 安装 deb 后执行：
 
 ```bash
-sudo apt install ./fcitx4-wayland-bridge_0.2.0_arm64.deb
+sudo apt install ./fcitx4-wayland-bridge_0.2.1_arm64.deb
 fcitx4-wayland-bridge --check-fcitx
 fcitx4-wayland-bridge-setup enable
 ```
@@ -298,7 +298,7 @@ fcitx-diagnose | head
 
 **能打字但看不到候选框**
 
-- 确认当前安装的是带候选窗镜像的 0.2.0 或更高版本，并且已经在安装后注销
+- 确认当前安装的是带候选窗镜像的 0.2.1 或更高版本，并且已经在安装后注销
   重新登录（KWin 5.27 不会实时重载输入法命令）。
 - 确认 KWin/XWayland 的 X11 显示可用：
   `echo "$DISPLAY"`、`DISPLAY=:1 xwininfo -root -tree | grep -i cpis`。
@@ -337,10 +337,10 @@ debuild -b -us -uc
 ```
 
 生成的文件位于上级目录，例如
-`../fcitx4-wayland-bridge_0.2.0_arm64.deb`。安装：
+`../fcitx4-wayland-bridge_0.2.1_arm64.deb`。安装：
 
 ```bash
-sudo apt install ./fcitx4-wayland-bridge_0.2.0_arm64.deb
+sudo apt install ./fcitx4-wayland-bridge_0.2.1_arm64.deb
 ```
 
 打包规则为了避免构建机上的 `/usr/local` 库污染，会在 `debian/rules` 中
