@@ -84,8 +84,9 @@ context 资源以及 keyboard 资源**。这一点与协议文档中“客户端
 - fcitx4 客户端：`libgio`/GDBus，访问会话总线上的
   `org.fcitx.Fcitx` 服务
 - 键盘映射：`libxkbcommon`
+- 候选窗捕获：Xlib（`libX11`）访问当前会话的 XWayland 显示
 - 事件循环：GLib `GMainLoop`，外加一个监听 Wayland fd 的自定义
-  `GSource`
+  `GSource` 和一个 50ms 的候选窗轮询定时器
 
 ### 初始化
 
@@ -96,7 +97,10 @@ context 资源以及 keyboard 资源**。这一点与协议文档中“客户端
    `WAYLAND_SOCKET`，因此 KWin 启动时会连接到那个私有输入法连接。
 4. 绑定 registry 中的 `zwp_input_method_v1`（version 1）。如果找不到，
    说明程序不是由 KWin 作为输入法启动的，程序退出并给出明确错误。
-5. 把 Wayland fd 加入 GLib 主循环。
+5. 同时绑定 `wl_compositor`、`wl_shm` 和 `zwp_input_panel_v1`（均为
+   version 1），创建 input-panel overlay surface。候选窗尚未出现时该
+   surface 不附加 buffer，因此不会映射到屏幕。
+6. 把 Wayland fd 加入 GLib 主循环，并启动候选窗轮询定时器。
 
 D-Bus 和 XKB context 必须在第一次 Wayland roundtrip 之前初始化：如果
 KWin 在桥接程序启动时已经有活动的文本输入，`activate` 以及随后的
@@ -139,6 +143,75 @@ Fcitx InputContext.ProcessKeyEvent(keyval, keycode, state, type, time)
 
 如果 keymap 还没有加载、sym 无效或 fcitx 不可用，桥接程序仍然会通过
 `context.key` 转发原始事件，保证普通键盘输入不丢。
+
+## 候选窗镜像路径
+
+KWin 5.27 的 `zwp_input_method_v1` 没有把文本光标矩形作为事件送给输入法
+进程；它只从应用的 text-input 协议读取 `cursorRectangle()`，并用这个矩形
+摆放输入法创建的 **input-panel surface**（KWin 源码中的
+`InputPanelV1Window::reposition()`）。普通 Wayland 客户端也拿不到 surface
+的全局坐标。
+
+fcitx4 和搜狗候选窗是独立的 X11 窗口，不能成为 KWin 的 input-panel
+surface；在桥接程序不调用 fcitx4 `SetCursorRect` 时，CPIS 候选窗会保持
+离屏或未映射。当前方案分两步解决：
+
+1. 桥接程序捕获 fcitx4 的 X11 候选窗像素，保留 Sogou 候选窗的外观。
+2. 桥接程序把像素上传到 `zwp_input_panel_v1` 的 overlay surface，由 KWin
+   按真实 text-input 光标矩形把候选窗放在插入点附近。
+
+桥接程序**不会**调用 `SetCursorRect`。这样原始 CPIS 候选窗继续留在屏幕
+外，不会在屏幕上出现第二个候选窗。
+
+### 候选窗识别
+
+桥接程序每 50ms 轮询一次（只在当前 fcitx 输入上下文聚焦时工作）：
+
+- 扫描 X11 根窗口的直接子窗口；
+- 匹配 WM_CLASS 为 `cpis-panel-service` 且高度至少 50 像素的窗口，或
+  class 为 `fcitx`、标题为 `Fcitx Input Window` 的窗口；
+- 优先选择 mapped 的 CPIS 候选窗，其次 mapped 的 fcitx 候选窗，再其次
+  保存一个未映射的候选窗 ID 作为后续轮询对象；
+- 没有候选窗时每 100ms 重新扫描；已记住但暂时未映射时每 500ms 重新扫描；
+- 已知窗口的 `XGetWindowAttributes()` 每次轮询都会检查，map 状态或尺寸
+  变化会触发镜像或隐藏。
+
+这个识别依赖当前 UOS 搜狗/CPIS 的窗口结构。CPIS 还会创建高度较小的辅助
+窗口（例如 30 像素），高度过滤用于避开它们。`.desktop` 和协议层都不需要
+修改。
+
+### X11 捕获和 Wayland 上传
+
+候选窗变为 `IsViewable` 后，桥接程序：
+
+1. 用 `XGetImage()` 读取窗口的完整像素；当前 CPIS 窗口深度为 32、
+   alpha 全为 255，也可以按普通 TrueColor 读取。
+2. 按 XImage 的 red/green/blue mask 转换到小端 `0xffRRGGBB`，并计算
+   FNV-1a 哈希；内容未变时跳过上传。
+3. 用 `memfd_create()` + `mmap()` 创建共享内存，经 `wl_shm` 创建
+   `WL_SHM_FORMAT_XRGB8888` buffer，再通过 `wl_surface.attach/damage/commit`
+   提交给 input-panel surface。
+4. 使用单个 buffer，并等待 KWin 的 `wl_buffer.release` 后再复用；尺寸变化
+   只在 buffer 不忙时重建共享内存。
+5. 候选窗变成未映射、失去输入上下文或 deactivate 时，以
+   `attach(NULL)` + `commit` 隐藏镜像 surface。
+
+overlay surface 在启动时创建一次，跨 activate/deactivate 复用。程序清理时
+删除轮询定时器，隐藏并销毁 role/surface/buffer，关闭 X11 连接，再销毁
+compositor/shm/input-panel 代理。
+
+### 摆放和已知边界
+
+- KWin 在 input-panel surface 首次映射、buffer 尺寸变化和输出变化时调用
+  `reposition()`；它没有把 text-input 的 cursor-rectangle 变化连接到
+  每次 reposition。候选栏宽度变化会触发重新定位；宽度不变但光标在文本中
+  移动时，候选窗可能暂时停留在旧位置。
+- 捕获只复制图像，不转发鼠标事件，也不处理悬停和翻页按钮点击。首版只支持
+  键盘选词。
+- 当前实现使用不透明 XRGB8888，忽略候选窗像素的 alpha；如果候选窗未来使用
+  阴影或半透明边缘，会按不透明颜色显示。
+- 如果 fcitx UI 把原始候选窗显示在屏幕内，桥接程序不会自动隐藏它；当前
+  Sogou/CPIS 在未调用 `SetCursorRect` 时保持离屏，符合镜像方案的前提。
 
 ### 按键消费和转发
 
@@ -194,7 +267,8 @@ ProcessKeyEvent(keyval: u, keycode: u, state: u, type: i, time: u) -> i
 - 不声明 `CAPACITY_SURROUNDING_TEXT`，避免处理 fcitx4 使用 UTF-8 字符数、
   Wayland 使用字节数的单位差异，也无需承诺上下文文本同步。
 - 不声明 `CAPACITY_CLIENT_SIDE_UI`，因此候选窗口仍由 fcitx 的 X11 UI
-  显示；桥接程序只负责 preedit 和 commit。
+  提供候选内容和绘制结果；桥接程序只捕获并镜像该 X11 窗口的图像，不接收
+  fcitx4 的 client-side UI 事件，也不自行计算候选词布局。
 - 不声明 `CAPACITY_CLIENT_UNFOCUS_COMMIT`，让 fcitx 自己决定失焦时是否
   提交预编辑。实际由于 KWin 在 deactivate 后立刻销毁 context，桥接端无法
   补发失焦提交（见已知限制）。
@@ -235,6 +309,8 @@ fcitx 调用失败时会销毁当前输入上下文并进入重试状态，按�
 - fcitx 重试使用 `g_timeout_add_seconds`；
 - SIGINT/SIGTERM 使用 `g_unix_signal_add`；
 - Wayland fd 通过自定义 `GSource` 集成。
+- X11 候选窗轮询使用 `g_timeout_add(50ms)`；X11 连接不在主循环中注册事件
+  fd，捕获通过同步 `XGetImage` 完成，窗口很小，单次读取成本可控。
 
 Wayland `GSource` 注意 `wl_display_prepare_read()` 与主循环 poll 的配合：
 
@@ -258,12 +334,17 @@ context。两者不能互相替代：Qt 插件不能让 Chromium 使用输入法
 
 ## 已知边界
 
-- KWin input-method-v1 不提供光标矩形，候选窗口位置无法精确同步。
+- KWin input-method-v1 不提供光标矩形；桥接程序依赖 KWin 的 input-panel
+  overlay 机制摆放候选窗，KWin 5.27 的重新定位触发条件有限（见上节）。
 - 未声明 surrounding text 和 client-side UI，属于协议层面的主动取舍。
 - 焦点切换时 KWin 立即销毁 context，导致无法补发失焦预编辑提交。
 - `ForwardKey` 依赖 KWin 对 keysym 的事件回退，在 text-input-v3 客户端上
   并非所有 keysym 都能转换成应用可识别的文本/按键。
 - 只支持 fcitx4。fcitx5/IBus 和 GNOME/Wlroots 合成器不在范围内。
-- fcitx4 候选窗口仍是一个 X11 窗口，需要 XWayland 正在运行。
+- fcitx4 候选窗口捕获依赖 XWayland 和 `DISPLAY`，候选窗镜像也依赖搜狗/
+  CPIS 的 X11 窗口类名和层级；找不到候选窗时预编辑和提交仍可工作，但
+  没有候选框。
+- 候选窗镜像首版只支持键盘选词，不支持鼠标点击，也不负责原始候选窗的
+  隐藏；它依赖当前 CPIS 窗口在未设置 `SetCursorRect` 时保持离屏。
 - UOS 的 KWin 5.27 实测不会即时重载 `[Wayland] InputMethod`，通常需要
   注销重新登录。

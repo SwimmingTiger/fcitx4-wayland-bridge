@@ -24,14 +24,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/types.h>
 #include <unistd.h>
+
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <xkbcommon/xkbcommon.h>
 
 #ifndef PROJECT_VERSION
-#define PROJECT_VERSION "0.1.0"
+#define PROJECT_VERSION "0.2.0"
 #endif
 
 #define APP_NAME "fcitx4-wayland-bridge"
@@ -52,6 +56,13 @@
  * timeout so a dead server cannot block KWin's input forwarding forever. */
 #define FCITX_CALL_TIMEOUT_MS 2000
 
+/* Candidate-window mirroring. */
+#define MIRROR_POLL_MS 50
+#define CANDIDATE_CPIS_MIN_HEIGHT 50
+#define CANDIDATE_FCITX_MIN_HEIGHT 10
+#define CANDIDATE_DISCOVERY_POLLS 2
+#define CANDIDATE_RESCAN_POLLS 10
+
 typedef struct Bridge Bridge;
 
 struct Bridge {
@@ -69,6 +80,28 @@ struct Bridge {
     struct zwp_input_method_v1 *input_method;
     struct zwp_input_method_context_v1 *context;
     struct wl_keyboard *keyboard;
+
+    /* Candidate window mirror: X11 window captured into a Wayland
+     * input-panel overlay surface, positioned by KWin. */
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct zwp_input_panel_v1 *input_panel;
+    struct wl_surface *panel_surface;
+    struct zwp_input_panel_surface_v1 *panel_role;
+    struct wl_buffer *panel_buffer;
+    gpointer panel_data;
+    gsize panel_size;
+    gint panel_width;
+    gint panel_height;
+    guint32 panel_hash;
+    gboolean panel_visible;
+    gboolean panel_buffer_busy;
+    Window candidate_window;
+    gboolean candidate_is_cpis;
+    Display *xdisplay;
+    gboolean x11_failed;
+    guint x11_poll_id;
+    guint x11_poll_counter;
 
     struct xkb_context *xkb_context;
     struct xkb_keymap *xkb_keymap;
@@ -114,6 +147,7 @@ static void schedule_retry(Bridge *b);
 static void cancel_retry(Bridge *b);
 static void drop_context(Bridge *b, gboolean focus_out);
 static void wayland_flush(Bridge *b);
+static void panel_hide(Bridge *b);
 
 /* -------------------------------------------------------------------------- */
 /* Fcitx 4 D-Bus                                                               */
@@ -424,6 +458,7 @@ static void drop_context(Bridge *b, gboolean focus_out)
     b->serial = 0;
     b->last_time = 0;
     cancel_retry(b);
+    panel_hide(b);
 
     if (focus_out && b->icid >= 0)
         fcitx_focus_out(b, TRUE);
@@ -432,6 +467,501 @@ static void drop_context(Bridge *b, gboolean focus_out)
         wl_keyboard_destroy(keyboard);
     if (context)
         wl_proxy_destroy((struct wl_proxy *)context);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Candidate window mirroring                                                  */
+/* -------------------------------------------------------------------------- */
+
+static int mirror_x11_error_handler(Display *display, XErrorEvent *event)
+{
+    (void)display;
+    (void)event;
+    return 0;
+}
+
+static guint8 mirror_color_channel(unsigned long value, unsigned long mask)
+{
+    unsigned long m = mask;
+    unsigned long channel;
+    unsigned int shift = 0;
+    unsigned int bits = 0;
+
+    if (!mask)
+        return 0;
+    while (!(m & 1UL)) {
+        m >>= 1;
+        shift++;
+    }
+    while (m & 1UL) {
+        m >>= 1;
+        bits++;
+    }
+    channel = value >> shift;
+    if (bits <= 8)
+        channel = (channel * 255UL) / ((1UL << bits) - 1UL);
+    else
+        channel >>= (bits - 8);
+    return (guint8)(channel & 0xff);
+}
+
+static gboolean mirror_open_x11(Bridge *b)
+{
+    if (b->xdisplay)
+        return TRUE;
+    if (b->x11_failed)
+        return FALSE;
+
+    b->xdisplay = XOpenDisplay(NULL);
+    if (!b->xdisplay) {
+        b->x11_failed = TRUE;
+        LOG_ERR(b, "Could not open the X11 display for candidate mirroring; "
+                   "candidate windows will not be shown");
+        return FALSE;
+    }
+    XSetErrorHandler(mirror_x11_error_handler);
+    LOG_DEBUG(b, "Opened X11 display for candidate mirroring");
+    return TRUE;
+}
+
+static gboolean mirror_is_candidate(Bridge *b,
+                                    Window window,
+                                    const XWindowAttributes *attr,
+                                    gboolean *is_cpis)
+{
+    XClassHint hint = {NULL, NULL};
+    gchar *title = NULL;
+    gboolean cpis = FALSE;
+    gboolean fcitx = FALSE;
+    gboolean matched = FALSE;
+
+    if (!attr || attr->width <= 0 || attr->height <= 0)
+        return FALSE;
+
+    if (XGetClassHint(b->xdisplay, window, &hint)) {
+        if (hint.res_name) {
+            if (g_ascii_strcasecmp(hint.res_name, "cpis-panel-service") == 0)
+                cpis = TRUE;
+            else if (g_ascii_strcasecmp(hint.res_name, "fcitx") == 0)
+                fcitx = TRUE;
+        }
+        if (hint.res_class) {
+            if (g_ascii_strcasecmp(hint.res_class, "cpis-panel-service") == 0)
+                cpis = TRUE;
+            else if (g_ascii_strcasecmp(hint.res_class, "fcitx") == 0)
+                fcitx = TRUE;
+        }
+        if (hint.res_name)
+            XFree(hint.res_name);
+        if (hint.res_class)
+            XFree(hint.res_class);
+    }
+
+    if (cpis && attr->height >= CANDIDATE_CPIS_MIN_HEIGHT) {
+        *is_cpis = TRUE;
+        matched = TRUE;
+    } else if (fcitx) {
+        if (XFetchName(b->xdisplay, window, &title) && title &&
+            g_ascii_strcasecmp(title, "Fcitx Input Window") == 0) {
+            *is_cpis = FALSE;
+            matched = TRUE;
+        }
+        if (title)
+            XFree(title);
+    }
+
+    return matched;
+}
+
+static gboolean mirror_window_usable(const XWindowAttributes *attr,
+                                     gboolean is_cpis)
+{
+    gint min_height = is_cpis
+                          ? CANDIDATE_CPIS_MIN_HEIGHT
+                          : CANDIDATE_FCITX_MIN_HEIGHT;
+
+    return attr &&
+           attr->map_state == IsViewable &&
+           attr->width > 0 &&
+           attr->height >= min_height &&
+           attr->width <= 4096 &&
+           attr->height <= 2048;
+}
+
+static Window mirror_scan_candidate(Bridge *b, gboolean *is_cpis)
+{
+    Window root_return = None;
+    Window parent_return = None;
+    Window *children = NULL;
+    Window best_view_cpis = None;
+    Window best_view_other = None;
+    Window best_hidden_cpis = None;
+    Window best_hidden_other = None;
+    unsigned int nchildren = 0;
+    unsigned int i;
+
+    *is_cpis = FALSE;
+    if (!XQueryTree(b->xdisplay,
+                    DefaultRootWindow(b->xdisplay),
+                    &root_return,
+                    &parent_return,
+                    &children,
+                    &nchildren))
+        return None;
+
+    for (i = 0; i < nchildren; i++) {
+        XWindowAttributes attr;
+        gboolean cpis = FALSE;
+
+        if (!XGetWindowAttributes(b->xdisplay, children[i], &attr))
+            continue;
+        if (!mirror_is_candidate(b, children[i], &attr, &cpis))
+            continue;
+
+        if (attr.map_state == IsViewable) {
+            if (cpis) {
+                if (!best_view_cpis)
+                    best_view_cpis = children[i];
+            } else if (!best_view_other) {
+                best_view_other = children[i];
+            }
+        } else {
+            if (cpis) {
+                if (!best_hidden_cpis)
+                    best_hidden_cpis = children[i];
+            } else if (!best_hidden_other) {
+                best_hidden_other = children[i];
+            }
+        }
+    }
+    if (children)
+        XFree(children);
+
+    if (best_view_cpis) {
+        *is_cpis = TRUE;
+        return best_view_cpis;
+    }
+    if (best_view_other) {
+        *is_cpis = FALSE;
+        return best_view_other;
+    }
+    if (best_hidden_cpis) {
+        *is_cpis = TRUE;
+        return best_hidden_cpis;
+    }
+    if (best_hidden_other) {
+        *is_cpis = FALSE;
+        return best_hidden_other;
+    }
+    return None;
+}
+
+static void panel_buffer_release(void *data, struct wl_buffer *buffer)
+{
+    Bridge *b = data;
+
+    (void)buffer;
+    b->panel_buffer_busy = FALSE;
+}
+
+static const struct wl_buffer_listener panel_buffer_listener = {
+    .release = panel_buffer_release,
+};
+
+static void panel_destroy_buffer(Bridge *b)
+{
+    if (b->panel_buffer) {
+        wl_buffer_destroy(b->panel_buffer);
+        b->panel_buffer = NULL;
+    }
+    if (b->panel_data) {
+        munmap(b->panel_data, b->panel_size);
+        b->panel_data = NULL;
+    }
+    b->panel_size = 0;
+    b->panel_width = 0;
+    b->panel_height = 0;
+    b->panel_hash = 0;
+    b->panel_buffer_busy = FALSE;
+}
+
+static gboolean panel_ensure_buffer(Bridge *b, gint width, gint height)
+{
+    gint stride;
+    gsize size;
+    gint fd;
+    gpointer data;
+    struct wl_shm_pool *pool;
+    struct wl_buffer *buffer;
+
+    if (b->panel_buffer && b->panel_width == width && b->panel_height == height)
+        return TRUE;
+    if (!b->shm || b->panel_buffer_busy)
+        return FALSE;
+    if (b->panel_buffer)
+        panel_destroy_buffer(b);
+    if (width <= 0 || height <= 0 || width > 4096 || height > 2048)
+        return FALSE;
+
+    stride = width * 4;
+    size = (gsize)stride * (gsize)height;
+    fd = memfd_create("fcitx4-wayland-bridge-panel", MFD_CLOEXEC);
+    if (fd < 0) {
+        LOG_ERR(b, "Could not create shared memory for candidate mirror: %s",
+                strerror(errno));
+        return FALSE;
+    }
+    if (ftruncate(fd, (off_t)size) < 0) {
+        LOG_ERR(b, "Could not size shared memory for candidate mirror: %s",
+                strerror(errno));
+        close(fd);
+        return FALSE;
+    }
+    data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) {
+        LOG_ERR(b, "Could not map shared memory for candidate mirror: %s",
+                strerror(errno));
+        close(fd);
+        return FALSE;
+    }
+
+    pool = wl_shm_create_pool(b->shm, fd, (gint32)size);
+    if (!pool) {
+        munmap(data, size);
+        close(fd);
+        return FALSE;
+    }
+    buffer = wl_shm_pool_create_buffer(pool,
+                                       0,
+                                       width,
+                                       height,
+                                       stride,
+                                       WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    if (!buffer) {
+        munmap(data, size);
+        return FALSE;
+    }
+
+    wl_buffer_add_listener(buffer, &panel_buffer_listener, b);
+    b->panel_buffer = buffer;
+    b->panel_data = data;
+    b->panel_size = size;
+    b->panel_width = width;
+    b->panel_height = height;
+    b->panel_buffer_busy = FALSE;
+    return TRUE;
+}
+
+static void panel_hide(Bridge *b)
+{
+    if (!b->panel_surface || !b->panel_visible)
+        return;
+
+    wl_surface_attach(b->panel_surface, NULL, 0, 0);
+    wl_surface_commit(b->panel_surface);
+    b->panel_visible = FALSE;
+    wayland_flush(b);
+    LOG_DEBUG(b, "Hid candidate window mirror");
+}
+
+static gboolean panel_present_image(Bridge *b, XImage *image)
+{
+    gint width = image->width;
+    gint height = image->height;
+    gboolean size_changed;
+    gboolean attach;
+    guint32 hash = 2166136261u;
+    guint32 *pixels;
+    gint x;
+    gint y;
+
+    if (width <= 0 || height <= 0 || width > 4096 || height > 2048)
+        return FALSE;
+
+    size_changed = !b->panel_buffer ||
+                   b->panel_width != width ||
+                   b->panel_height != height;
+    if (size_changed && b->panel_buffer_busy)
+        return FALSE;
+    if (!panel_ensure_buffer(b, width, height))
+        return FALSE;
+
+    pixels = b->panel_data;
+    for (y = 0; y < height; y++) {
+        for (x = 0; x < width; x++) {
+            unsigned long pixel = XGetPixel(image, x, y);
+            guint8 r = mirror_color_channel(pixel, image->red_mask);
+            guint8 g = mirror_color_channel(pixel, image->green_mask);
+            guint8 bl = mirror_color_channel(pixel, image->blue_mask);
+            guint32 out = 0xff000000u |
+                          ((guint32)r << 16) |
+                          ((guint32)g << 8) |
+                          (guint32)bl;
+            pixels[(gsize)y * (gsize)width + (gsize)x] = out;
+            hash = (hash ^ out) * 16777619u;
+        }
+    }
+
+    attach = !b->panel_visible || size_changed || hash != b->panel_hash;
+    if (attach) {
+        wl_surface_attach(b->panel_surface, b->panel_buffer, 0, 0);
+        wl_surface_damage(b->panel_surface, 0, 0, width, height);
+        wl_surface_commit(b->panel_surface);
+        b->panel_buffer_busy = TRUE;
+        b->panel_visible = TRUE;
+        b->panel_hash = hash;
+        LOG_DEBUG(b, "Mirroring candidate window (%dx%d)", width, height);
+        wayland_flush(b);
+    }
+    return TRUE;
+}
+
+static void try_create_panel(Bridge *b)
+{
+    if (b->panel_surface ||
+        !b->compositor ||
+        !b->shm ||
+        !b->input_panel ||
+        !b->input_method)
+        return;
+
+    b->panel_surface = wl_compositor_create_surface(b->compositor);
+    if (!b->panel_surface) {
+        LOG_ERR(b, "Could not create the candidate mirror surface");
+        return;
+    }
+    b->panel_role = zwp_input_panel_v1_get_input_panel_surface(
+        b->input_panel, b->panel_surface);
+    if (!b->panel_role) {
+        LOG_ERR(b, "Could not create the input-panel surface role");
+        wl_surface_destroy(b->panel_surface);
+        b->panel_surface = NULL;
+        return;
+    }
+    zwp_input_panel_surface_v1_set_overlay_panel(b->panel_role);
+    LOG_DEBUG(b, "Created input-panel overlay surface for candidate mirroring");
+    wayland_flush(b);
+}
+
+static gboolean mirror_poll_cb(gpointer data)
+{
+    Bridge *b = data;
+    XWindowAttributes attr;
+    XImage *image;
+    gboolean viewable = FALSE;
+    gboolean need_scan = FALSE;
+    gboolean is_cpis = FALSE;
+
+    if (!b->panel_surface)
+        return G_SOURCE_CONTINUE;
+
+    if (!b->context || b->icid < 0 || !b->ic_focused) {
+        panel_hide(b);
+        return G_SOURCE_CONTINUE;
+    }
+    if (!mirror_open_x11(b)) {
+        panel_hide(b);
+        return G_SOURCE_CONTINUE;
+    }
+
+    b->x11_poll_counter++;
+
+    if (b->candidate_window != None) {
+        if (!XGetWindowAttributes(b->xdisplay, b->candidate_window, &attr)) {
+            b->candidate_window = None;
+            need_scan = TRUE;
+        } else {
+            viewable = mirror_window_usable(&attr, b->candidate_is_cpis);
+        }
+    }
+
+    if (b->candidate_window == None) {
+        if ((b->x11_poll_counter % CANDIDATE_DISCOVERY_POLLS) == 1)
+            need_scan = TRUE;
+    } else if (!viewable &&
+               (b->x11_poll_counter % CANDIDATE_RESCAN_POLLS) == 0) {
+        need_scan = TRUE;
+    }
+
+    if (need_scan) {
+        Window found = mirror_scan_candidate(b, &is_cpis);
+        if (found != None) {
+            if (found != b->candidate_window) {
+                LOG_DEBUG(b, "Found candidate X11 window 0x%lx (%s)",
+                          (unsigned long)found,
+                          is_cpis ? "cpis-panel-service" : "fcitx");
+            }
+            b->candidate_window = found;
+            b->candidate_is_cpis = is_cpis;
+            if (XGetWindowAttributes(b->xdisplay, found, &attr)) {
+                viewable = mirror_window_usable(&attr, is_cpis);
+            } else {
+                b->candidate_window = None;
+                viewable = FALSE;
+            }
+        } else if (b->candidate_window == None) {
+            viewable = FALSE;
+        }
+    }
+
+    if (!viewable) {
+        panel_hide(b);
+        return G_SOURCE_CONTINUE;
+    }
+    if (b->panel_buffer_busy)
+        return G_SOURCE_CONTINUE;
+
+    image = XGetImage(b->xdisplay,
+                      b->candidate_window,
+                      0, 0,
+                      (unsigned int)attr.width,
+                      (unsigned int)attr.height,
+                      AllPlanes,
+                      ZPixmap);
+    if (!image) {
+        LOG_DEBUG(b, "XGetImage failed for candidate window 0x%lx",
+                  (unsigned long)b->candidate_window);
+        return G_SOURCE_CONTINUE;
+    }
+    panel_present_image(b, image);
+    XDestroyImage(image);
+    return G_SOURCE_CONTINUE;
+}
+
+static void panel_cleanup(Bridge *b)
+{
+    if (b->x11_poll_id) {
+        g_source_remove(b->x11_poll_id);
+        b->x11_poll_id = 0;
+    }
+    panel_hide(b);
+    if (b->panel_role) {
+        zwp_input_panel_surface_v1_destroy(b->panel_role);
+        b->panel_role = NULL;
+    }
+    if (b->panel_surface) {
+        wl_surface_destroy(b->panel_surface);
+        b->panel_surface = NULL;
+    }
+    panel_destroy_buffer(b);
+    if (b->xdisplay) {
+        XCloseDisplay(b->xdisplay);
+        b->xdisplay = NULL;
+    }
+    if (b->compositor) {
+        wl_proxy_destroy((struct wl_proxy *)b->compositor);
+        b->compositor = NULL;
+    }
+    if (b->shm) {
+        wl_proxy_destroy((struct wl_proxy *)b->shm);
+        b->shm = NULL;
+    }
+    if (b->input_panel) {
+        wl_proxy_destroy((struct wl_proxy *)b->input_panel);
+        b->input_panel = NULL;
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1037,7 +1567,31 @@ static void registry_global(void *data,
             LOG_DEBUG(b, "Bound zwp_input_method_v1 (global %u, version %u)",
                       name, version);
         }
+    } else if (strcmp(interface, wl_compositor_interface.name) == 0 &&
+               !b->compositor) {
+        b->compositor = wl_registry_bind(registry,
+                                         name,
+                                         &wl_compositor_interface,
+                                         1);
+        LOG_DEBUG(b, "Bound wl_compositor (global %u, version %u)",
+                  name, version);
+    } else if (strcmp(interface, wl_shm_interface.name) == 0 &&
+               !b->shm) {
+        b->shm = wl_registry_bind(registry,
+                                  name,
+                                  &wl_shm_interface,
+                                  1);
+        LOG_DEBUG(b, "Bound wl_shm (global %u, version %u)", name, version);
+    } else if (strcmp(interface, zwp_input_panel_v1_interface.name) == 0 &&
+               !b->input_panel) {
+        b->input_panel = wl_registry_bind(registry,
+                                          name,
+                                          &zwp_input_panel_v1_interface,
+                                          1);
+        LOG_DEBUG(b, "Bound zwp_input_panel_v1 (global %u, version %u)",
+                  name, version);
     }
+    try_create_panel(b);
 }
 
 static void registry_global_remove(void *data,
@@ -1088,6 +1642,7 @@ static gboolean bridge_init_wayland(Bridge *b)
         return FALSE;
     }
 
+    try_create_panel(b);
     return TRUE;
 }
 
@@ -1237,6 +1792,8 @@ static void bridge_cleanup(Bridge *b)
     if (b->icid >= 0)
         fcitx_destroy_ic(b, TRUE);
 
+    panel_cleanup(b);
+
     if (b->fcitx_signal_id) {
         g_dbus_connection_signal_unsubscribe(b->bus, b->fcitx_signal_id);
         b->fcitx_signal_id = 0;
@@ -1352,6 +1909,12 @@ int main(int argc, char **argv)
         LOG_ERR(&bridge, "Could not create the Wayland event source");
         goto out;
     }
+
+    bridge.x11_poll_id = g_timeout_add(MIRROR_POLL_MS,
+                                       mirror_poll_cb,
+                                       &bridge);
+    if (!bridge.x11_poll_id)
+        LOG_ERR(&bridge, "Could not start the candidate mirror timer");
 
     LOG_INFO(&bridge, "started; waiting for KWin to activate a text input");
 

@@ -10,6 +10,7 @@ Build-Depends: debhelper-compat (= 13),
                libwayland-bin,
                libwayland-dev,
                libxkbcommon-dev,
+               libx11-dev,
                libglib2.0-dev
 Standards-Version: 4.5.1
 Rules-Requires-Root: no
@@ -22,7 +23,9 @@ Description: Wayland input-method bridge for Fcitx 4
  This package provides a small daemon that exposes Fcitx 4 input contexts
  through KWin's Wayland input-method-v1 protocol.  It allows native Wayland
  applications such as Chromium to use Fcitx 4 (including the UOS Sogou
- fcitx4 module) without falling back to X11/XWayland.
+ fcitx4 module) without falling back to X11/XWayland.  It also mirrors the
+ Fcitx 4 X11 candidate window onto a Wayland input-panel surface so KWin can
+ position candidates near the text cursor.
  .
  The bridge must be launched by KWin as its input method process; it cannot
  be used as a normal Wayland client.  A helper command is included to enable

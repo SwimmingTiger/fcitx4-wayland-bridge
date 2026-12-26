@@ -1,4 +1,4 @@
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 TOPDIR := $(CURDIR)
 BUILD := $(TOPDIR)/build
 BIN := $(BUILD)/fcitx4-wayland-bridge
@@ -6,6 +6,7 @@ TEST_BUILD := $(BUILD)/tests
 TEST_SERVER_HEADER := $(TEST_BUILD)/input-method-unstable-v1-server-protocol.h
 TEST_SERVER := $(TEST_BUILD)/mock-input-method-server
 TEST_FAKE := $(TEST_BUILD)/fake-fcitx
+TEST_CANDIDATE := $(TEST_BUILD)/fake-candidate-window
 
 PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
@@ -22,7 +23,7 @@ PROTOCOL_HEADER := $(BUILD)/input-method-unstable-v1-client-protocol.h
 PROTOCOL_SOURCE := $(BUILD)/input-method-unstable-v1-protocol.c
 PROTOCOL_OBJECT := $(BUILD)/input-method-unstable-v1-protocol.o
 
-PKGS := wayland-client xkbcommon glib-2.0 gio-2.0
+PKGS := wayland-client xkbcommon glib-2.0 gio-2.0 x11
 CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE \
 	-DPROJECT_VERSION=\"$(VERSION)\" \
@@ -69,7 +70,7 @@ check: $(BIN)
 check-fcitx: $(BIN)
 	$(BIN) --check-fcitx
 
-tests: $(TEST_FAKE) $(TEST_SERVER)
+tests: $(TEST_FAKE) $(TEST_SERVER) $(TEST_CANDIDATE)
 
 $(TEST_BUILD): | $(BUILD)
 	mkdir -p $@
@@ -85,6 +86,10 @@ $(TEST_SERVER): tests/mock-input-method-server.c $(TEST_SERVER_HEADER) $(PROTOCO
 $(TEST_FAKE): tests/fake-fcitx.c | $(TEST_BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) tests/fake-fcitx.c \
 		$(shell $(PKG_CONFIG) --libs gio-2.0 glib-2.0) -o $@
+
+$(TEST_CANDIDATE): tests/fake-candidate-window.c | $(TEST_BUILD)
+	$(CC) $(CFLAGS) $(LDFLAGS) tests/fake-candidate-window.c \
+		$(shell $(PKG_CONFIG) --libs x11) -o $@
 
 check-integration: $(BIN) tests
 	$(CURDIR)/tests/run-integration.sh

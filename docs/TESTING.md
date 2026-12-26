@@ -69,7 +69,8 @@ make check-integration
 
 它使用 `dbus-run-session` 启动私有 D-Bus 会话，运行一个假的
 `org.fcitx.Fcitx` 服务，并通过 `tests/mock-input-method-server.c` 模拟
-KWin 的 `zwp_input_method_v1` 全局对象和脚本化键盘事件。测试验证：
+KWin 的 `zwp_input_method_v1`、`wl_compositor`、`wl_shm` 和
+`zwp_input_panel_v1` 全局对象，以及脚本化键盘事件。测试验证：
 
 - 键盘 keymap 和 modifiers 的传递以及 XKB keysym 计算；
 - fcitx 返回 0 时通过 `context.key` 转发原按键；
@@ -80,8 +81,28 @@ KWin 的 `zwp_input_method_v1` 全局对象和脚本化键盘事件。测试验�
 - deactivate 后不向已被 KWin/模拟服务销毁的 context 发送请求；
 - 退出时调用 fcitx 的 `FocusOut`/`DestroyIC`。
 
-测试不访问真实 fcitx、KWin、Chromium 或桌面 Wayland socket。需要
-`dbus-run-session`（通常随 `dbus` 包提供）；缺少该工具时测试会以 77 退出。
+当环境中有可用的 X11 `DISPLAY` 时，测试还会启动
+`tests/fake-candidate-window.c`，在当前 X11 显示上创建一个位于屏幕上方的
+离屏、override-redirect 的 `cpis-panel-service` 测试窗口，并验证：
+
+- 桥接程序创建 overlay input-panel surface；
+- 第一帧 320×88 的像素被正确捕获并以 `WL_SHM_FORMAT_XRGB8888` 上传，
+  四象限颜色和坐标方向正确；
+- 测试窗口经 `SIGUSR1` 变为 360×88 并更换配色后，镜像能重建 buffer、
+  上传新尺寸和新像素；
+- 测试窗口经 `SIGUSR2` 取消映射后，桥接程序以 NULL buffer 提交隐藏。
+
+没有 `DISPLAY` 或没有 X11 时，候选窗部分自动跳过，键盘/预编辑/提交测试
+仍然执行。也可以显式跳过：
+
+```bash
+FCITX4_BRIDGE_TEST_SKIP_MIRROR=1 make check-integration
+```
+
+基础测试不访问真实 fcitx、KWin、Chromium 或桌面 Wayland socket；候选窗
+子测试会在当前 X11 显示中短暂创建离屏窗口，但不会向真实应用输入字符。
+测试需要 `dbus-run-session`（通常随 `dbus` 包提供）；缺少该工具时测试
+会以 77 退出。
 
 ## 4. 启用脚本的隔离测试
 
@@ -176,7 +197,13 @@ export CHROME_EXTRA_FLAGS="--ozone-platform=wayland --use-gl=angle --use-angle=g
 3. 打开一个普通网页输入框，点击；
 4. 按 `Ctrl+Space` 激活 fcitx4 中文输入法；
 5. 输入拼音，确认出现 fcitx 候选窗口，选择候选后中文进入输入框；
-6. 切换焦点到另一个窗口再回来，确认输入不崩溃、桥接进程仍存在。
+6. 确认候选窗出现在文本插入点附近，而不是屏幕左上角或屏幕外；原 CPIS
+   候选窗应保持离屏，屏幕上只应看到一个候选窗；
+7. 继续输入让候选栏宽度变化，确认镜像候选窗宽度随之变化，并且没有明显
+   重影或冻结；
+8. 切换焦点到另一个窗口再回来，确认输入不崩溃、桥接进程仍存在。
+
+首版只支持键盘选词，鼠标点击候选词、悬停和翻页按钮属于未支持功能。
 
 如果 fcitx 当前是“英文/关闭”状态，先通过 `fcitx-remote` 或 fcitx 配置确认
 当前输入法。调试时可以在桌面文件 `Exec` 末尾临时加 `--debug`，重新登录后
@@ -201,7 +228,8 @@ fcitx4-wayland-bridge-setup status
 ## 8. 日志与调试
 
 - `--debug` 会输出激活/失焦、键值、`ProcessKeyEvent` 返回值、
-  fcitx 信号和 Wayland 上下文错误等调试信息。
+  fcitx 信号、Wayland 上下文错误，以及候选窗镜像的 X11 连接、窗口识别、
+  尺寸和显示/隐藏日志。
 - 桥接程序的 stderr 由 KWin 的 `ForwardedErrorChannel` 转发；具体落盘位置
   取决于 UOS 会话启动方式。
 - 检查 KWin 是否加载了输入法命令：
@@ -219,5 +247,8 @@ fcitx4-wayland-bridge-setup status
   注销重新登录来验证。
 - KWin 的 `zwp_input_method_v1` 只对 KWin 启动的私有连接可见，普通测试
   客户端无法伪造这个连接。
+- 自动化测试使用自制离屏候选窗和 mock input-panel 服务端，验证了捕获、
+  上传和隐藏像素，但不能代替真实 KWin 的 overlay 摆放结果；候选窗是否
+  贴着 Chromium 插入点仍需要在注销重登后的真实会话中人工确认。
 - 真实的搜狗输入法引擎状态依赖用户会话和配置；`--check-fcitx` 只验证
   D-Bus 上下文协议，不发送会产生候选词的中文按键。

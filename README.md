@@ -26,7 +26,9 @@
 
 本程序就是 KWin 启动的那个输入法进程：它接收 KWin 的键盘事件，通过
 D-Bus 调用 fcitx4 的输入上下文接口，再把预编辑和提交字符串送回给
-Wayland 文本输入客户端。
+Wayland 文本输入客户端。由于 fcitx4 的候选窗仍然是 X11 窗口，本程序还会
+捕获该窗口的像素，把它镜像到 KWin 的 `zwp_input_panel_v1` overlay
+surface 上，由 KWin 按文本插入点摆位。
 
 ## 工作方式概览
 
@@ -41,6 +43,13 @@ fcitx4-wayland-bridge
           │  org.fcitx.Fcitx D-Bus 输入上下文
           ▼
    Fcitx 4 + 搜狗 fcitx4 模块
+          │  X11 候选窗（cpis-panel-service / Fcitx Input Window）
+          │  XGetImage 捕获
+          ▼
+fcitx4-wayland-bridge
+          │  wl_shm buffer + zwp_input_panel_v1 overlay
+          ▼
+       KWin 5.27（按 text-input 光标矩形摆放候选窗）
 ```
 
 更详细的协议、按键和信号处理见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，
@@ -54,9 +63,12 @@ fcitx4-wayland-bridge
   （如 UOS 搜狗输入法）。
 - Chromium/Chrome 原生 Wayland 模式，并开启 `--enable-wayland-ime`。
 - 构建时需要：GCC、Make、pkg-config、`wayland-scanner`、
-  `libwayland-dev`、`libxkbcommon-dev`、`libglib2.0-dev`。
+  `libwayland-dev`、`libxkbcommon-dev`、`libx11-dev`、`libglib2.0-dev`。
 - 运行时会链接：`libwayland-client`、`libxkbcommon`、`libgio-2.0`、
-  `libglib-2.0`；软件包通过 `${shlibs:Depends}` 自动声明。
+  `libglib-2.0`、`libX11`；软件包通过 `${shlibs:Depends}` 自动声明。
+- 候选窗镜像依赖 KWin 的 XWayland 和可连接的 `DISPLAY`。fcitx4/搜狗的
+  候选窗本身是 X11 窗口；没有 X11 时桥接仍可输入和提交文字，但不会显示
+  候选窗。
 
 > 本项目只桥接 fcitx4。fcitx5、IBus 不需要这个桥；如果将来 UOS 完全迁移到
 > fcitx5，应直接使用 fcitx5 自带的 Wayland 模块。
@@ -87,6 +99,8 @@ make check-integration
 
 它使用私有 D-Bus 和模拟的 Wayland input-method 服务端，验证键盘转发、
 预编辑/提交字符串、`ForwardKey` 和 deactivate 清理，不会影响真实桌面。
+在存在可用的 X11 显示时，测试还会创建一个离屏的假候选窗，校验候选窗
+捕获、`wl_shm` 上传、尺寸变化和隐藏流程；没有 X11 时这部分自动跳过。
 测试说明见 [docs/TESTING.md](docs/TESTING.md)。
 
 ## 检查 fcitx4 接口
@@ -114,7 +128,7 @@ Fcitx D-Bus 服务: org.fcitx.Fcitx
 安装 deb 后执行：
 
 ```bash
-sudo apt install ./fcitx4-wayland-bridge_0.1.0_arm64.deb
+sudo apt install ./fcitx4-wayland-bridge_0.2.0_arm64.deb
 fcitx4-wayland-bridge --check-fcitx
 fcitx4-wayland-bridge-setup enable
 ```
@@ -172,8 +186,12 @@ Electron 应用，更适合只放在 LBrowser 的启动器或桌面会话脚本�
 3. `Compositing: Hardware accelerated`
 
 然后点击一个原生 Wayland 页面的输入框，按 `Ctrl+Space` 打开 fcitx4 输入法，
-输入中文。此时应该能看到 fcitx 的预编辑和候选窗口，回车/空格提交后的中文
-应进入 Chromium 输入框。
+输入中文。此时应该能看到 fcitx 的预编辑和候选窗口，候选窗口由 KWin 放在
+文本插入点附近，回车/空格提交后的中文应进入 Chromium 输入框。
+
+> 候选面板只在 fcitx 处于中文组词状态时出现。英文状态下 fcitx 不生成
+> 候选词，桥接也不会显示候选面板；按当前 fcitx/搜狗配置的中英文切换键
+> （本环境为 Shift）切回中文即可。桥接程序不改变 fcitx 的触发键设置。
 
 ## 禁用/回滚
 
@@ -199,9 +217,23 @@ pkill -TERM -f '^/usr/bin/fcitx4-wayland-bridge( |$)'
 - **没有 surrounding text 支持**：桥接程序不声明
   `CAPACITY_SURROUNDING_TEXT`，因此 fcitx 不能读取光标周围文本，也不会
   发出删除周围文本的请求（如退格修改已有文本的某些高级行为）。
-- **候选窗口定位可能不准确**：fcitx4 的候选窗口仍是 X11 窗口（通过 XWayland
-  显示）。KWin input-method-v1 没有光标矩形事件，桥接程序无法调用
-  `SetCursorRect`，候选窗口位置可能不在当前输入框附近。
+- **候选窗镜像依赖 X11 窗口结构**：桥接程序按 WM_CLASS
+  `cpis-panel-service`（高度至少 50 像素）或 fcitx classic 的
+  `Fcitx Input Window` 识别候选窗，并用 `XGetImage` 捕获。搜狗/CPIS
+  更新窗口类名、层级或样式后，可能需要调整识别逻辑；候选窗捕获失败时
+  文字输入和提交不受影响，只是没有候选框。
+- **候选窗必须保持离屏或未映射**：桥接程序不调用 fcitx4 的
+  `SetCursorRect`，因此当前 Sogou/CPIS 候选窗保持原来的离屏状态，不会与
+  镜像窗口重复。若某些 fcitx UI 把原始候选窗显示在屏幕内，本版本不会
+  自动隐藏它，可能出现两个候选窗。
+- **首版只支持键盘选词**：镜像只复制候选窗图像，不转发鼠标点击、悬停或
+  翻页操作。可以用键盘上下左右、空格/回车选词；鼠标点击候选词尚未支持。
+- **候选窗由 KWin 按 text-input 光标矩形摆放**：KWin 5.27 只在 input-panel
+  surface 首次映射、尺寸变化和输出变化时重新定位。候选栏宽度变化会触发
+  重定位；宽度不变但光标移动（例如换行）时，位置可能暂时不跟随。
+- **候选窗像素按不透明 XRGB8888 上传**：当前 CPIS 候选窗像素 alpha 全为
+  255，所以显示正确。如果候选窗使用阴影或半透明边缘，这些像素会按不透明
+  颜色显示，可能留下深色边缘。
 - **焦点切换时可能丢失未完成的预编辑**：KWin 在发出 `deactivate` 事件后
   会立即销毁服务端输入上下文，桥接端不能再向它发送提交请求。未完成的
   预编辑可能在切走焦点时丢弃。已提交的文本不受影响。
@@ -264,6 +296,21 @@ fcitx-diagnose | head
 - 查看 KWin 是否加载了输入法命令，以及 fcitx4 是否在运行：
   `fcitx4-wayland-bridge-setup status`、`fcitx-remote`。
 
+**能打字但看不到候选框**
+
+- 确认当前安装的是带候选窗镜像的 0.2.0 或更高版本，并且已经在安装后注销
+  重新登录（KWin 5.27 不会实时重载输入法命令）。
+- 确认 KWin/XWayland 的 X11 显示可用：
+  `echo "$DISPLAY"`、`DISPLAY=:1 xwininfo -root -tree | grep -i cpis`。
+  正常情况下，空闲时 CPIS 候选窗可能是 `IsUnMapped`，组合输入时变为
+  `IsViewable`，位置仍可能在屏幕外。
+- 临时在桌面文件的 `Exec` 末尾加上 `--debug` 并重新登录，观察 KWin
+  转发的 stderr 中是否出现 `Opened X11 display for candidate mirroring`、
+  `Found candidate X11 window` 和 `Mirroring candidate window`。
+- 查看桥接进程是否能识别当前 fcitx UI：
+  `busctl --user call org.fcitx.Fcitx /inputmethod org.fcitx.Fcitx.InputMethod GetCurrentUI`。
+  本版本主要验证的是 `fcitx-classic-ui` + Sogou CPIS 候选窗。
+
 **有候选窗口，但选词后文字不进入浏览器**
 
 可以临时用 `fcitx4-wayland-bridge --debug` 的调试日志检查 fcitx 是否发出了
@@ -280,7 +327,7 @@ KWin 抓取到的键盘事件，不改变 fcitx 的热键配置。
 ## 从源码构建 deb
 
 确认系统已安装 `debhelper`、`libwayland-dev`、`libxkbcommon-dev`、
-`libglib2.0-dev` 等构建依赖。仓库中的 `debian/` 使用
+`libx11-dev`、`libglib2.0-dev` 等构建依赖。仓库中的 `debian/` 使用
 `debhelper-compat (= 13)` 和 `3.0 (native)` 源码格式。
 
 ```bash
@@ -290,10 +337,10 @@ debuild -b -us -uc
 ```
 
 生成的文件位于上级目录，例如
-`../fcitx4-wayland-bridge_0.1.0_arm64.deb`。安装：
+`../fcitx4-wayland-bridge_0.2.0_arm64.deb`。安装：
 
 ```bash
-sudo apt install ./fcitx4-wayland-bridge_0.1.0_arm64.deb
+sudo apt install ./fcitx4-wayland-bridge_0.2.0_arm64.deb
 ```
 
 打包规则为了避免构建机上的 `/usr/local` 库污染，会在 `debian/rules` 中
@@ -318,6 +365,7 @@ fcitx4-wayland-bridge/
 ├── tests/
 │   ├── fake-fcitx.c                  私有 D-Bus 上的假 fcitx 服务
 │   ├── mock-input-method-server.c    模拟 KWin input-method 服务端
+│   ├── fake-candidate-window.c       离屏 CPIS 候选窗测试替身
 │   └── run-integration.sh            隔离集成测试入口
 ├── Makefile
 └── LICENSE
